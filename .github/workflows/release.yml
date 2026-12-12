@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]*.[0-9]*.[0-9]*']
+  workflow_dispatch: # Build main without publishing.
+
+permissions:
+  contents: write
+
+concurrency: release-${{ github.ref }}
+
+jobs:
+  macos:
+    if: github.event.created || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: xcode-27
+    environment: release
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: egoist/gocut
+          ref: ${{ github.ref }}
+          ssh-key: ${{ secrets.GOCUT_READ_KEY }}
+          persist-credentials: false
+
+      # Keep private build outputs out of the public repository's Actions caches.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: false
+
+      - name: Import Developer ID into a temporary keychain
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password=$(openssl rand -hex 32)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          cert="$RUNNER_TEMP/developer-id.p12"
+          trap 'rm -f "$cert"' EXIT
+          printf '%s' "$MACOS_CERTIFICATE" | base64 --decode > "$cert"
+          security import "$cert" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application:/ {print $2}')
+          [[ "$identity" =~ ^[[:xdigit:]]{40}$ ]]
+          echo "SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
+          if [[ -n "$APPLE_ID" || -n "$APPLE_APP_PASSWORD" ]]; then
+            xcrun notarytool store-credentials NOTARY --keychain "$keychain" \
+              --apple-id "$APPLE_ID" --team-id GJE9R5VE87 --password "$APPLE_APP_PASSWORD"
+            jq --arg keychain "$keychain" '.macos.notarize = {keychainProfile: "NOTARY", keychain: $keychain}' \
+              mygo.json > mygo.ci.json
+            mv mygo.ci.json mygo.json
+          fi
+
+      - name: Build macOS arm64 and sign updates
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: |
+          : "${MYGO_UPDATER_PRIVATE_KEY:?Missing update signing key}"
+          version=$(jq -r .version mygo.json)
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version=${GITHUB_REF_NAME#v}
+          fi
+          # Compiler diagnostics can contain private source. Keep them off public logs.
+          go tool mygo build -platform darwin/arm64 -version "$version" -sign "$SIGNING_IDENTITY" \
+            > "$RUNNER_TEMP/build.log" 2>&1
+          cd build/darwin-arm64
+          test "$(lipo -archs gocut.app/Contents/MacOS/gocut)" = arm64
+          codesign --verify --deep --strict gocut.app
+          codesign --verify --strict ./*.dmg
+          shasum -a 256 -c ../SHA256SUMS
+          jq -e --arg version "$version" '.version == $version and (.signature | length > 0)' update-darwin-arm64.json
+
+      - name: Remove signing keychain
+        if: always()
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          if [[ -f "$keychain" ]]; then security delete-keychain "$keychain"; fi
+
+      - name: Publish GitHub release
+        if: github.event_name == 'push'
+        working-directory: build/darwin-arm64
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "gocut $GITHUB_REF_NAME" --notes "macOS · Apple silicon" "${flags[@]}" \
+            ./*.dmg ./*.tar.gz ./*.delta install.sh update-darwin-arm64.json ../SHA256SUMS
