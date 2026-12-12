@@ -13,7 +13,7 @@ concurrency: release-${{ github.ref }}
 jobs:
   macos:
     if: github.event.created || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
-    runs-on: xcode-27
+    runs-on: macos-26
     environment: release
     defaults:
       run:
