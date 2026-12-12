@@ -57,13 +57,12 @@ jobs:
           identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application:/ {print $2}')
           [[ "$identity" =~ ^[[:xdigit:]]{40}$ ]]
           echo "SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
-          if [[ -n "$APPLE_ID" || -n "$APPLE_APP_PASSWORD" ]]; then
-            xcrun notarytool store-credentials NOTARY --keychain "$keychain" \
-              --apple-id "$APPLE_ID" --team-id GJE9R5VE87 --password "$APPLE_APP_PASSWORD"
-            jq --arg keychain "$keychain" '.macos.notarize = {keychainProfile: "NOTARY", keychain: $keychain}' \
-              mygo.json > mygo.ci.json
-            mv mygo.ci.json mygo.json
-          fi
+
+          xcrun notarytool store-credentials NOTARY --keychain "$keychain" \
+            --apple-id "${APPLE_ID:?}" --team-id GJE9R5VE87 --password "${APPLE_APP_PASSWORD:?}"
+          jq --arg keychain "$keychain" '.macos.notarize = {keychainProfile: "NOTARY", keychain: $keychain}' \
+            mygo.json > mygo.ci.json
+          mv mygo.ci.json mygo.json
 
       - name: Build macOS arm64 and sign updates
         env:
@@ -75,12 +74,14 @@ jobs:
             version=${GITHUB_REF_NAME#v}
           fi
           # Compiler diagnostics can contain private source. Keep them off public logs.
-          go tool mygo build -platform darwin/arm64 -version "$version" -sign "$SIGNING_IDENTITY" \
-            > "$RUNNER_TEMP/build.log" 2>&1
+          go tool mygo build -platform darwin/arm64 -version "$version" -sign "$SIGNING_IDENTITY" 2>&1 \
+            | awk '/^  [○✓] / {print; fflush()}'
           cd build/darwin-arm64
           test "$(lipo -archs gocut.app/Contents/MacOS/gocut)" = arm64
           codesign --verify --deep --strict gocut.app
           codesign --verify --strict ./*.dmg
+          xcrun stapler validate gocut.app
+          xcrun stapler validate ./*.dmg
           shasum -a 256 -c ../SHA256SUMS
           jq -e --arg version "$version" '.version == $version and (.signature | length > 0)' update-darwin-arm64.json
 
