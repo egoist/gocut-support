@@ -3,16 +3,27 @@ name: Release
 on:
   push:
     tags: ['v[0-9]*.[0-9]*.[0-9]*']
-  workflow_dispatch: # Build main without publishing.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish/attach (empty = dry-run on main)'
+        required: false
+        default: ''
+        type: string
+      skip_macos:
+        description: 'Skip macOS arm64 (e.g. when macOS was already built locally)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
-concurrency: release-${{ github.ref }}
+concurrency: release-${{ inputs.tag || github.ref }}
 
 jobs:
   build:
-    if: github.event.created || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    if: (github.event.created || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && !(inputs.skip_macos && matrix.id == 'darwin-arm64')
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     environment: release
@@ -52,7 +63,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: egoist/gocut
-          ref: ${{ github.ref }}
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
           ssh-key: ${{ secrets.GOCUT_READ_KEY }}
           persist-credentials: false
 
@@ -102,12 +113,19 @@ jobs:
         env:
           MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
           GH_TOKEN: ${{ github.token }}
+          DISPATCH_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           : "${MYGO_UPDATER_PRIVATE_KEY:?Missing update signing key}"
-          version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' mygo.json | head -n 1)
+          tag="$DISPATCH_TAG"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            version=${GITHUB_REF_NAME#v}
+            tag="$GITHUB_REF_NAME"
+          fi
+          if [[ -n "$tag" ]]; then
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+            version=${tag#v}
+          else
+            version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' mygo.json | head -n 1)
           fi
           [[ -n "$version" ]]
 
@@ -155,7 +173,7 @@ jobs:
           grep -Eq '"signature": "[^"]+"' "$manifest"
 
       - name: Stage release assets
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || inputs.tag != ''
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -167,7 +185,7 @@ jobs:
           cp ../SHA256SUMS "../../stage/SHA256SUMS.${{ matrix.id }}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || inputs.tag != ''
         with:
           name: release-${{ matrix.id }}
           path: stage/
@@ -182,7 +200,7 @@ jobs:
 
   publish:
     needs: build
-    if: github.event_name == 'push' && github.event.created
+    if: (github.event_name == 'push' && github.event.created) || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -194,6 +212,9 @@ jobs:
           path: artifacts
 
       - name: Merge assets and verify checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -212,8 +233,15 @@ jobs:
             done
           done
 
-          # Merge per-platform checksums and ensure no filename has conflicting digests.
-          cat artifacts/release-*/SHA256SUMS.* | LC_ALL=C sort -u | LC_ALL=C sort -k2,2 > release/SHA256SUMS
+          sum_files=(artifacts/release-*/SHA256SUMS.*)
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --output existing-SHA256SUMS 2>/dev/null; then
+              sum_files+=(existing-SHA256SUMS)
+            fi
+          fi
+
+          # Merge checksums and ensure no filename has conflicting digests.
+          cat "${sum_files[@]}" | LC_ALL=C sort -u | LC_ALL=C sort -k2,2 > release/SHA256SUMS
           dups=$(awk '{print $2}' release/SHA256SUMS | sort | uniq -d)
           if [[ -n "$dups" ]]; then
             echo "Conflicting checksums for: $dups" >&2
@@ -221,23 +249,30 @@ jobs:
           fi
 
           cd release
-          sha256sum -c SHA256SUMS
+          sha256sum --ignore-missing -c SHA256SUMS
+          for f in *; do
+            if [[ "$f" == SHA256SUMS || "$f" == update-*.json ]]; then
+              continue
+            fi
+            grep -Fq "  $f" SHA256SUMS
+          done
           ls -lh
 
       - name: Publish GitHub release
         working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           shopt -s nullglob
           flags=()
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+          if [[ "$RELEASE_TAG" == *-* ]]; then
             flags+=(--prerelease)
           fi
-          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-              --title "GoCut $GITHUB_REF_NAME" --notes "macOS · Windows · Linux" "${flags[@]}"
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+              --title "GoCut $RELEASE_TAG" --notes "macOS · Windows · Linux" "${flags[@]}"
           fi
 
           assets=()
@@ -249,6 +284,7 @@ jobs:
               assets+=("$f")
             fi
           done
-          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
-          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${manifests[@]}"
-          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false "${flags[@]}"
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber "${manifests[@]}"
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "GoCut $RELEASE_TAG" --notes "macOS · Windows · Linux" --draft=false "${flags[@]}"
