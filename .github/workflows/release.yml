@@ -62,15 +62,12 @@ jobs:
           go-version-file: go.mod
           cache: false
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        timeout-minutes: 5
         with:
           version: 0.17.1
           use-cache: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         if: runner.os != 'macOS'
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
-        if: runner.os == 'Linux'
-        with:
-          tool: cargo-zigbuild
 
       - name: Import Developer ID into a temporary keychain
         if: runner.os == 'macOS'
