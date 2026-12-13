@@ -11,10 +11,40 @@ permissions:
 concurrency: release-${{ github.ref }}
 
 jobs:
-  macos:
+  build:
     if: github.event.created || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
-    runs-on: macos-26
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
     environment: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            id: darwin-arm64
+            os: macos-26
+            platform: darwin/arm64
+            arch: arm64
+          - name: Windows amd64
+            id: windows-amd64
+            os: windows-latest
+            platform: windows/amd64
+            arch: amd64
+          - name: Windows arm64
+            id: windows-arm64
+            os: windows-11-arm
+            platform: windows/arm64
+            arch: arm64
+          - name: Linux amd64
+            id: linux-amd64
+            os: ubuntu-24.04
+            platform: linux/amd64
+            arch: amd64
+          - name: Linux arm64
+            id: linux-arm64
+            os: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
     defaults:
       run:
         shell: bash
@@ -35,8 +65,15 @@ jobs:
         with:
           version: 0.17.1
           use-cache: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: runner.os != 'macOS'
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        if: runner.os == 'Linux'
+        with:
+          tool: cargo-zigbuild
 
       - name: Import Developer ID into a temporary keychain
+        if: runner.os == 'macOS'
         env:
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -64,44 +101,157 @@ jobs:
             mygo.json > mygo.ci.json
           mv mygo.ci.json mygo.json
 
-      - name: Build macOS arm64 and sign updates
+      - name: Build ${{ matrix.name }} and sign updates
         env:
           MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           : "${MYGO_UPDATER_PRIVATE_KEY:?Missing update signing key}"
-          version=$(jq -r .version mygo.json)
+          version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' mygo.json | head -n 1)
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             version=${GITHUB_REF_NAME#v}
           fi
+          [[ -n "$version" ]]
+
+          sign_args=()
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            sign_args=(-sign "$SIGNING_IDENTITY")
+          fi
+
           # Compiler diagnostics can contain private source. Keep them off public logs.
-          go tool mygo build -platform darwin/arm64 -version "$version" -sign "$SIGNING_IDENTITY" 2>&1 \
-            | awk '/^  [○✓] / {print; fflush()}'
-          cd build/darwin-arm64
-          test "$(lipo -archs gocut.app/Contents/MacOS/gocut)" = arm64
-          codesign --verify --deep --strict gocut.app
-          codesign --verify --strict ./*.dmg
-          xcrun stapler validate gocut.app
-          xcrun stapler validate ./*.dmg
-          shasum -a 256 -c ../SHA256SUMS
-          jq -e --arg version "$version" '.version == $version and (.signature | length > 0)' update-darwin-arm64.json
+          go tool mygo build -platform "${{ matrix.platform }}" -version "$version" "${sign_args[@]}" 2>&1 \
+            | awk '/^  [○✓•✗] / {print; fflush()}'
+
+          cd "build/${{ matrix.id }}"
+          case "$RUNNER_OS" in
+            macOS)
+              test "$(lipo -archs GoCut.app/Contents/MacOS/GoCut)" = "${{ matrix.arch }}"
+              codesign --verify --deep --strict GoCut.app
+              codesign --verify --strict ./*.dmg
+              xcrun stapler validate GoCut.app
+              xcrun stapler validate ./*.dmg
+              ;;
+            Windows)
+              test -f GoCut.exe
+              test -f "gocut-setup-${version}-${{ matrix.arch }}.exe"
+              test -f "gocut-${version}-windows-${{ matrix.arch }}.tar.gz"
+              test -f install.ps1
+              ;;
+            Linux)
+              test -f gocut
+              test -f "gocut-${version}-linux-${{ matrix.arch }}.tar.gz"
+              test -f install.sh
+              ls ./*.deb ./*.rpm >/dev/null
+              ;;
+          esac
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c ../SHA256SUMS
+          else
+            shasum -a 256 -c ../SHA256SUMS
+          fi
+
+          manifest="update-${{ matrix.id }}.json"
+          test -f "$manifest"
+          grep -Fq "\"version\": \"$version\"" "$manifest"
+          grep -Eq '"signature": "[^"]+"' "$manifest"
+
+      - name: Stage release assets
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p stage
+          cd "build/${{ matrix.id }}"
+          for f in ./*.dmg ./*-setup-*.exe ./*.deb ./*.rpm ./*.tar.gz ./*.delta install.sh install.ps1 update-*.json; do
+            cp "$f" ../../stage/
+          done
+          cp ../SHA256SUMS "../../stage/SHA256SUMS.${{ matrix.id }}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push'
+        with:
+          name: release-${{ matrix.id }}
+          path: stage/
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Remove signing keychain
-        if: always()
+        if: always() && runner.os == 'macOS'
         run: |
           keychain="$RUNNER_TEMP/signing.keychain-db"
           if [[ -f "$keychain" ]]; then security delete-keychain "$keychain"; fi
 
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.event.created
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: artifacts
+
+      - name: Merge assets and verify checksums
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p release
+          for dir in artifacts/release-*; do
+            for f in "$dir"/*; do
+              base=$(basename "$f")
+              if [[ "$base" == SHA256SUMS.* ]]; then
+                continue
+              fi
+              if [[ -f "release/$base" ]]; then
+                cmp -s "$f" "release/$base"
+              else
+                cp "$f" "release/$base"
+              fi
+            done
+          done
+
+          # Merge per-platform checksums and ensure no filename has conflicting digests.
+          cat artifacts/release-*/SHA256SUMS.* | LC_ALL=C sort -u | LC_ALL=C sort -k2,2 > release/SHA256SUMS
+          dups=$(awk '{print $2}' release/SHA256SUMS | sort | uniq -d)
+          if [[ -n "$dups" ]]; then
+            echo "Conflicting checksums for: $dups" >&2
+            exit 1
+          fi
+
+          cd release
+          sha256sum -c SHA256SUMS
+          ls -lh
+
       - name: Publish GitHub release
-        if: github.event_name == 'push'
-        working-directory: build/darwin-arm64
+        working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           shopt -s nullglob
           flags=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             flags+=(--prerelease)
           fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "gocut $GITHUB_REF_NAME" --notes "macOS · Apple silicon" "${flags[@]}" \
-            ./*.dmg ./*.tar.gz ./*.delta install.sh update-darwin-arm64.json ../SHA256SUMS
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+              --title "GoCut $GITHUB_REF_NAME" --notes "macOS · Windows · Linux" "${flags[@]}"
+          fi
+
+          assets=()
+          manifests=()
+          for f in *; do
+            if [[ "$f" == update-*.json ]]; then
+              manifests+=("$f")
+            else
+              assets+=("$f")
+            fi
+          done
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${manifests[@]}"
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false "${flags[@]}"
