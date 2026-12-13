@@ -178,7 +178,7 @@ jobs:
           mkdir -p stage
           cd "build/${{ matrix.id }}"
           for f in ./*.dmg ./*-setup-*.exe ./*.deb ./*.rpm ./*.tar.gz ./*.delta install.sh install.ps1 update-*.json; do
-            cp "$f" ../../stage/
+            if [[ -f "$f" ]]; then cp "$f" ../../stage/; fi
           done
           cp ../SHA256SUMS "../../stage/SHA256SUMS.${{ matrix.id }}"
 
