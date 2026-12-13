@@ -22,40 +22,38 @@ permissions:
 concurrency: release-${{ inputs.tag || github.ref }}
 
 jobs:
+  plan:
+    if: github.event.created || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - id: matrix
+        env:
+          SKIP_MACOS: ${{ inputs.skip_macos }}
+        run: |
+          all='[
+            {"name":"macOS arm64","id":"darwin-arm64","os":"macos-26","platform":"darwin/arm64","arch":"arm64"},
+            {"name":"Windows amd64","id":"windows-amd64","os":"windows-latest","platform":"windows/amd64","arch":"amd64"},
+            {"name":"Windows arm64","id":"windows-arm64","os":"windows-11-arm","platform":"windows/arm64","arch":"arm64"},
+            {"name":"Linux amd64","id":"linux-amd64","os":"ubuntu-24.04","platform":"linux/amd64","arch":"amd64"},
+            {"name":"Linux arm64","id":"linux-arm64","os":"ubuntu-24.04-arm","platform":"linux/arm64","arch":"arm64"}
+          ]'
+          if [[ "$SKIP_MACOS" == "true" ]]; then
+            matrix=$(jq -cn --argjson all "$all" '{include: ($all | map(select(.id != "darwin-arm64")))}')
+          else
+            matrix=$(jq -cn --argjson all "$all" '{include: $all}')
+          fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
   build:
-    if: (github.event.created || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && !(inputs.skip_macos && matrix.id == 'darwin-arm64')
+    needs: plan
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     environment: release
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: macOS arm64
-            id: darwin-arm64
-            os: macos-26
-            platform: darwin/arm64
-            arch: arm64
-          - name: Windows amd64
-            id: windows-amd64
-            os: windows-latest
-            platform: windows/amd64
-            arch: amd64
-          - name: Windows arm64
-            id: windows-arm64
-            os: windows-11-arm
-            platform: windows/arm64
-            arch: arm64
-          - name: Linux amd64
-            id: linux-amd64
-            os: ubuntu-24.04
-            platform: linux/amd64
-            arch: amd64
-          - name: Linux arm64
-            id: linux-arm64
-            os: ubuntu-24.04-arm
-            platform: linux/arm64
-            arch: arm64
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     defaults:
       run:
         shell: bash
