@@ -140,6 +140,10 @@ jobs:
           case "$RUNNER_OS" in
             macOS)
               test "$(lipo -archs GoCut.app/Contents/MacOS/GoCut)" = "${{ matrix.arch }}"
+              test -f GoCut.app/Contents/Resources/libEngine.dylib
+              for dylib in libTranscribe.dylib libVoice.dylib libFacedetect.dylib; do
+                test -f "GoCut.app/Contents/Frameworks/$dylib"
+              done
               codesign --verify --deep --strict GoCut.app
               codesign --verify --strict ./*.dmg
               xcrun stapler validate GoCut.app
@@ -150,12 +154,22 @@ jobs:
               test -f "gocut-setup-${version}-${{ matrix.arch }}.exe"
               test -f "gocut-${version}-windows-${{ matrix.arch }}.tar.gz"
               test -f install.ps1
+              archive_files=$(tar -tzf "gocut-${version}-windows-${{ matrix.arch }}.tar.gz")
+              for dll in Engine.dll Transcribe.dll Voice.dll Facedetect.dll; do
+                test -f "$dll"
+                grep -Fxq "$dll" <<< "$archive_files"
+              done
               ;;
             Linux)
               test -f gocut
               test -f "gocut-${version}-linux-${{ matrix.arch }}.tar.gz"
               test -f install.sh
               ls ./*.deb ./*.rpm >/dev/null
+              archive_files=$(tar -tzf "gocut-${version}-linux-${{ matrix.arch }}.tar.gz")
+              for so in libEngine.so libTranscribe.so libVoice.so libFacedetect.so; do
+                test -f "$so"
+                grep -Fxq "$so" <<< "$archive_files"
+              done
               ;;
           esac
 
